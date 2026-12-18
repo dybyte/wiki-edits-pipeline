@@ -8,3 +8,5 @@ dbt/.user.yml
 .DS_Store
 .idea/
 .env
+stream/build/
+stream/.gradle/

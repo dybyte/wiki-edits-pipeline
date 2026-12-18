@@ -137,9 +137,10 @@ cd dbt && ../.venv/bin/dbt test                      # 중복 제거, 마트 대
 
 ```
 wiki-edits-pipeline/
-├── docker-compose.yml   # producer, consumer, Kafka, ClickHouse, Airflow, kafka-exporter, Prometheus, Grafana
+├── docker-compose.yml   # producer, consumer, Kafka, ClickHouse, Airflow, kafka-exporter, Prometheus, Grafana, stream(profile)
 ├── ingest/              # 프로듀서, 컨슈머, 둘이 쓰는 Dockerfile, 빈 오프셋 재적재, 학습용 샘플 적재
-├── warehouse/init/      # raw 테이블 DDL
+├── stream/              # 위키별 1분 편집 수를 세는 Kafka Streams 앱 (뼈대, 토폴로지 작성 중)
+├── warehouse/init/      # raw, stream 테이블 DDL
 ├── dbt/                 # staging, marts, tests
 ├── airflow/             # 매시간 dbt run → test를 실행하는 Airflow
 ├── monitoring/          # Prometheus 수집 설정, Grafana 데이터 소스·대시보드
