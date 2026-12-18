@@ -5,6 +5,19 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 echo "producer가 실행 중이고 다른 raw-loader consumer는 꺼져 있어야 합니다."
+# compose의 consumer 서비스가 켜져 있으면 같은 그룹끼리 파티션을 나눠 가져 실험이 섞이므로, 잠시 멈췄다가 끝나면 다시 켠다.
+compose_consumer_was_running="$(docker compose ps --status running --services 2>/dev/null | grep -x consumer || true)"
+restore_consumer() {
+  if [[ -n "$compose_consumer_was_running" ]]; then
+    docker compose start consumer >/dev/null
+  fi
+}
+trap restore_consumer EXIT
+if [[ -n "$compose_consumer_was_running" ]]; then
+  echo "compose consumer 서비스를 실험 동안 멈춥니다."
+  docker compose stop consumer >/dev/null
+fi
+
 echo "[1/4] 100건 insert 직후, offset commit 전에 consumer를 강제 종료합니다."
 set +e
 WIKI_FLUSH_MAX_ROWS=100 \

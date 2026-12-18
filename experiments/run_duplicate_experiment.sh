@@ -9,11 +9,25 @@ ch() {
     --user wiki --password wiki --query "$1"
 }
 
+# 실험 전후 마트 합계를 비교하므로 그사이 새 데이터가 들어오면 안 된다. compose 컨슈머가 켜져 있으면
+# 실험 동안 정상 종료(받은 메시지를 넣고 커밋)했다가 끝나면 다시 켠다. 프로듀서는 계속 돌고 Kafka가 쌓아 둔다.
+compose_consumer_was_running="$(docker compose ps --status running --services 2>/dev/null | grep -x consumer || true)"
+
 cleanup() {
   ch "alter table raw.raw_recentchange delete where kafka_partition = -999 settings mutations_sync = 2" >/dev/null || true
 }
-trap cleanup EXIT
+finish() {
+  cleanup
+  if [[ -n "$compose_consumer_was_running" ]]; then
+    docker compose start consumer >/dev/null
+  fi
+}
+trap finish EXIT
 cleanup
+if [[ -n "$compose_consumer_was_running" ]]; then
+  echo "compose consumer 서비스를 실험 동안 멈춥니다."
+  docker compose stop consumer >/dev/null
+fi
 
 echo "[1/4] 기준 mart와 테스트를 만듭니다."
 (cd dbt && ../.venv/bin/dbt run --no-use-colors && ../.venv/bin/dbt test --no-use-colors)

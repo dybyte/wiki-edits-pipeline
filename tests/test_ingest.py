@@ -1,5 +1,6 @@
 import datetime as dt
 import json
+import signal
 import unittest
 from unittest.mock import patch
 
@@ -20,6 +21,9 @@ class FakeMessage:
 
     def offset(self):
         return self._offset
+
+    def error(self):
+        return None
 
 
 class RecordingClient:
@@ -84,6 +88,60 @@ class ConsumerTest(unittest.TestCase):
             consumer.flush(RecordingClient(events), RecordingConsumer(events), [["row"]])
 
         self.assertEqual(["insert"], events)
+
+    def test_stop_signal_during_consume_flushes_received_messages_before_commit(self):
+        # 종료 신호가 consume()에서 기다리는 동안 온 상황을 흉내 낸다.
+        # 그때 받은 두 건이 batch에 들어가 insert된 뒤에야 commit돼야 한다 (2026-12-16에 유실이 났던 경로).
+        events: list[object] = []
+
+        class StopDuringConsume:
+            def __init__(self):
+                self.calls = 0
+
+            def consume(self, num_messages, timeout):
+                self.calls += 1
+                consumer.request_stop(signal.SIGTERM, None)
+                if self.calls == 1:
+                    return [
+                        FakeMessage({"meta": {"id": "a", "dt": "2026-12-16T09:00:00+00:00"}}, offset=1),
+                        FakeMessage({"meta": {"id": "b", "dt": "2026-12-16T09:00:01+00:00"}}, offset=2),
+                    ]
+                return []
+
+            def commit(self, asynchronous):
+                events.append("commit")
+
+        class BatchRecordingClient:
+            def insert(self, table, batch, column_names):
+                events.append(("insert", [row[0] for row in batch]))
+
+        with patch.object(consumer, "_stop_requested", False):
+            consumer.consume_loop(StopDuringConsume(), BatchRecordingClient())
+
+        self.assertEqual([("insert", ["a", "b"]), "commit"], events)
+
+
+class ReplayGapsTest(unittest.TestCase):
+    def test_read_range_returns_exactly_the_missing_offsets(self):
+        from ingest import replay_gaps
+
+        class FakeKafka:
+            def __init__(self):
+                self.assigned = None
+
+            def assign(self, partitions):
+                self.assigned = partitions[0]
+
+            def consume(self, num_messages, timeout):
+                start = self.assigned.offset
+                return [
+                    FakeMessage({"meta": {"id": f"e{o}", "dt": "2026-12-16T09:00:00+00:00"}}, partition=1, offset=o)
+                    for o in range(start, start + 10)
+                ]
+
+        rows = replay_gaps.read_range(FakeKafka(), partition=1, start=100, end=103)
+
+        self.assertEqual([100, 101, 102, 103], [row[4] for row in rows])
 
 
 class ProducerTest(unittest.TestCase):

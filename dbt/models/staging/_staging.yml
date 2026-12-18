@@ -1,5 +1,10 @@
 # 기본 제공 테스트. dbt test를 실행하면 각 줄이 "잘못된 행을 찾는 SQL"로 바뀌어 실행된다.
 models:
+  - name: stg_run_cutoff
+    description: "이번 dbt run이 보는 raw 적재 시각의 끝. staging이 이 시각까지만 읽어 마트와 테스트가 같은 시점을 본다"
+    columns:
+      - name: ingested_through
+        data_tests: [not_null]
   - name: stg_recentchange
     columns:
       - name: event_id

@@ -3,10 +3,14 @@
 --
 -- 컨슈머가 ClickHouse insert 뒤 Kafka offset commit 전에 죽으면 같은 이벤트가 raw에 다시 들어온다.
 -- raw는 수신 기록을 그대로 보존하고, staging에서 event_id별 가장 최근 적재 한 건만 남긴다.
+--
+-- 이번 dbt run의 기준 시각(stg_run_cutoff)까지 적재된 행만 본다. 기준을 중복 제거보다 먼저 걸어야 한다.
+-- 나중에 걸면 기준 시각 뒤에 들어온 중복 사본이 "가장 최근 적재"로 뽑혔다가 걸러져 이벤트가 통째로 빠진다.
 
 with source as (
     select *
     from {{ source('raw', 'raw_recentchange') }}
+    where ingested_at <= (select ingested_through from {{ ref('stg_run_cutoff') }})
     order by ingested_at desc, kafka_partition desc, kafka_offset desc
     limit 1 by event_id
 ),

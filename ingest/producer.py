@@ -29,7 +29,8 @@ from confluent_kafka import KafkaError, Message, Producer
 # on_delivery 콜백의 타입: (오류 또는 None, 메시지)를 받고 아무것도 돌려주지 않는 함수
 DeliveryCallback = Callable[[KafkaError | None, Message], None]
 
-BOOTSTRAP = "localhost:9092"
+# 맥에서 직접 실행하면 localhost:9092, compose 컨테이너에서는 kafka:19092를 환경 변수로 준다
+BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "localhost:9092")
 TOPIC = "wiki.recentchange"
 STREAM_URL = "https://stream.wikimedia.org/v2/stream/recentchange"
 # Wikimedia 정책에 맞춰 프로젝트와 연락 가능한 공개 계정을 보낸다.
