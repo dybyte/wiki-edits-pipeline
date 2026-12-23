@@ -24,6 +24,9 @@ services:
       test: ["CMD-SHELL", "clickhouse-client --user wiki --password wiki --query 'select 1'"]
       interval: 5s
       retries: 20
+    # 서버가 재부팅되거나 Docker가 다시 시작해도 자동으로 뜬다. `docker compose stop`으로 멈춘 것은 그대로 둔다.
+    # 오래 도는 서비스는 모두 같은 정책이다
+    restart: unless-stopped
 
   kafka:
     image: apache/kafka:4.1.0
@@ -57,6 +60,7 @@ services:
       test: ["CMD-SHELL", "nc -z localhost 9092"]
       interval: 5s
       retries: 20
+    restart: unless-stopped
 
   # EventStreams → Kafka. 끊기거나 재시작해도 체크포인트 volume에 저장한 위치부터 이어 받는다.
   # 맥에서 .venv로 직접 실행하는 프로듀서와 동시에 켜면 같은 이벤트를 두 번 보내므로, 둘 중 하나만 켠다.
@@ -72,6 +76,8 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   # Kafka → ClickHouse raw. 적재 뒤에만 offset을 commit한다.
@@ -90,25 +96,26 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
+      # 토픽이 생기기 전에 구독하면 "Unknown topic" 오류로 한 번 죽었다가 다시 뜬다. 토픽이 만들어진 뒤에 시작한다
+      kafka-init:
+        condition: service_completed_successfully
       clickhouse:
         condition: service_healthy
     restart: unless-stopped
 
-  # 실시간 경로의 출력 토픽을 미리 만들고 종료한다 (`docker compose ps -a`에서 exited로 보이면 정상).
-  # ClickHouse의 Kafka 엔진 테이블이 Streams 앱보다 먼저 떠도 구독할 토픽이 있게 한다.
-  # 결과가 분당 약 41행이라 파티션 하나로 충분하다. 한 파티션이면 오프셋 순서가 곧 출력 순서라 같은 창의 사본을 순서대로 볼 수 있다.
+  # 토픽 두 개를 미리 만들고 종료한다 (`docker compose ps -a`에서 exited로 보이면 정상).
+  # 이미 있으면 그대로 둔다. 컨슈머와 ClickHouse의 Kafka 엔진 테이블이 먼저 떠도 구독할 토픽이 있게 한다.
+  #   wiki.recentchange    원본 이벤트. 파티션 3개 (브로커의 자동 생성에 맡기지 않고 여기서 정한다)
+  #   wiki.edit_counts_1m  실시간 경로의 결과. 분당 약 41행이라 파티션 하나로 충분하다.
+  #                        한 파티션이면 오프셋 순서가 곧 출력 순서라 같은 창의 사본을 순서대로 볼 수 있다.
   kafka-init:
     image: apache/kafka:4.1.0
+    entrypoint: ["/bin/bash", "-ec"]
     command:
-      - /opt/kafka/bin/kafka-topics.sh
-      - --bootstrap-server
-      - kafka:19092
-      - --create
-      - --if-not-exists
-      - --topic
-      - wiki.edit_counts_1m
-      - --partitions
-      - "1"
+      - |
+        topics=/opt/kafka/bin/kafka-topics.sh
+        $$topics --bootstrap-server kafka:19092 --create --if-not-exists --topic wiki.recentchange --partitions 3 --replication-factor 1
+        $$topics --bootstrap-server kafka:19092 --create --if-not-exists --topic wiki.edit_counts_1m --partitions 1 --replication-factor 1
     depends_on:
       kafka:
         condition: service_healthy
@@ -150,7 +157,7 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
-    restart: on-failure   # 시작할 때 Kafka에 못 붙으면 종료하므로 다시 띄운다
+    restart: unless-stopped   # 시작할 때 Kafka에 못 붙으면 종료하므로 다시 띄운다
 
   prometheus:
     image: prom/prometheus:v3.5.0
@@ -159,6 +166,7 @@ services:
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - promdata:/prometheus   # 수집한 시계열. 컨테이너를 다시 만들어도 실험 그래프가 남는다
+    restart: unless-stopped
 
   grafana:
     image: grafana/grafana:12.2.0
@@ -176,6 +184,7 @@ services:
       - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
     depends_on:
       - prometheus
+    restart: unless-stopped
 
   # 학습·로컬 개발용 all-in-one Airflow. SQLite와 단일 프로세스 구성이므로 운영용은 아니다.
   # http://localhost:8080, 최초 admin 비밀번호는 `docker compose logs airflow`에서 확인한다.
@@ -201,6 +210,7 @@ services:
     depends_on:
       clickhouse:
         condition: service_healthy
+    restart: unless-stopped
 
 volumes:
   chdata:
