@@ -6,12 +6,17 @@
 --
 -- 이번 dbt run의 기준 시각(stg_run_cutoff)까지 적재된 행만 본다. 기준을 중복 제거보다 먼저 걸어야 한다.
 -- 나중에 걸면 기준 시각 뒤에 들어온 중복 사본이 "가장 최근 적재"로 뽑혔다가 걸러져 이벤트가 통째로 빠진다.
+--
+-- 정렬은 raw의 정렬 키(event_ts, event_id)로 시작한다. 그러면 ClickHouse가 디스크에 정렬된 순서대로 읽고
+-- 전체를 메모리에 올려 다시 정렬하지 않는다. 적재 시각부터 정렬하던 때는 raw 92만 행에서 ClickHouse가 메모리 부족으로 죽었다.
+-- 같은 event_id의 사본은 event_ts도 같아서(둘 다 같은 이벤트의 meta.id, meta.dt에서 온다) 이 순서에서 서로 붙어 나오고,
+-- 그 안에서는 가장 최근에 적재된 것이 먼저 온다. event_ts가 다른 사본이 생긴다면 event_ts가 이른 쪽이 남는다.
 
 with source as (
     select *
     from {{ source('raw', 'raw_recentchange') }}
     where ingested_at <= (select ingested_through from {{ ref('stg_run_cutoff') }})
-    order by ingested_at desc, kafka_partition desc, kafka_offset desc
+    order by event_ts, event_id, ingested_at desc, kafka_partition desc, kafka_offset desc
     limit 1 by event_id
 ),
 

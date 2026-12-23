@@ -11,4 +11,7 @@ wiki_edits:
       user: "{{ env_var('CLICKHOUSE_USER', 'wiki') }}"
       password: "{{ env_var('CLICKHOUSE_PASSWORD', 'wiki') }}"
       schema: analytics
-      threads: 4
+      # dbt가 한 번에 보내는 쿼리 수. staging이 뷰라서 이를 읽는 쿼리마다 원본 전체의 중복 제거를 다시 한다.
+      # 4개를 겹쳐 보내면 메모리 합계가 ClickHouse 한도를 넘는다 (원본 108만 행, 한도 4.05GiB에서 dbt test가 6번 중 5번 실패).
+      # 그래서 하나씩 보낸다. 측정은 experiments/README.md의 "실험으로 찾은 문제 (2026-12-19)" 4번.
+      threads: 1
