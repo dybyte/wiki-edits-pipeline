@@ -13,3 +13,23 @@ models:
         data_tests: [not_null]
       - name: wiki
         data_tests: [not_null]
+  - name: rpt_stream_vs_batch
+    description: "(분, 위키)별로 실시간 경로와 배치 경로가 센 편집 수를 나란히 놓은 대조표. 값이 다른 행은 tests/assert_stream_matches_batch.sql이 경고한다"
+    columns:
+      - name: window_start
+        description: "1분 창의 시작 (UTC, 이벤트 시각 meta.dt 기준)"
+        data_tests: [not_null]
+      - name: wiki
+        data_tests: [not_null]
+      - name: batch_edit_count
+        description: "staging에서 다시 센 값. 0이면 배치에 이 분이 없다"
+      - name: stream_edit_count
+        description: "Kafka Streams가 낸 값 중 가장 늦게 나온 것. 0이면 스트림에 이 창이 없다"
+      - name: diff
+        description: "stream_edit_count - batch_edit_count. 양수면 스트림이 더 셌다"
+      - name: stream_copies
+        description: "스트림 앱이 이 창의 결과를 출력 토픽에 몇 번 썼는지. 정상은 1"
+      - name: stream_copies_differ
+        description: "여러 번 들어온 결과의 값이 서로 달랐으면 1"
+      - name: stream_emitted_at
+        description: "스트림이 마지막 결과를 낸 시각. 창이 끝난 뒤 얼마나 지나 나왔는지 볼 때 쓴다"

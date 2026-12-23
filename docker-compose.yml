@@ -122,18 +122,21 @@ services:
     restart: on-failure
 
   # Kafka → 위키별 1분 편집 수 (Kafka Streams, Java). 원본 토픽을 consumer와 다른 그룹(application.id)으로 읽는다.
-  # 토폴로지를 구현하기 전에는 시작하자마자 종료되므로 profile로 묶어 `docker compose up`에서 뺀다.
-  # 켜기: docker compose --profile stream up -d --build stream
+  # 결과는 wiki.edit_counts_1m 토픽에 쓰고, ClickHouse가 그 토픽을 직접 읽어 stream.edit_counts_1m에 넣는다.
   stream:
     build: ./stream
-    profiles: ["stream"]
     environment:
       KAFKA_BOOTSTRAP: kafka:19092
-      # 실험에서 바꾸는 값. 예: STREAM_GRACE_SEC=0 docker compose --profile stream up -d stream
+      # 아래는 실험에서 바꾸는 값이다. 예: STREAM_GRACE_SEC=0 docker compose up -d stream
+      # application.id를 바꾸면 새 컨슈머 그룹과 새 상태로 처음부터 시작한다 (설정이 다른 앱의 상태를 이어받지 않게)
+      APPLICATION_ID: ${STREAM_APPLICATION_ID:-wiki-edit-counts}
       WINDOW_GRACE_SEC: ${STREAM_GRACE_SEC:-30}
       PROCESSING_GUARANTEE: ${STREAM_PROCESSING_GUARANTEE:-exactly_once_v2}
       STATESTORE_CACHE_MAX_BYTES: ${STREAM_CACHE_MAX_BYTES:-}
+      MAX_PARTITION_FETCH_BYTES: ${STREAM_MAX_PARTITION_FETCH_BYTES:-}
       AUTO_OFFSET_RESET: ${STREAM_AUTO_OFFSET_RESET:-latest}
+    ports:
+      - "127.0.0.1:9404:9404"   # 지표 (JMX exporter agent). Prometheus는 compose 네트워크 안에서 stream:9404로 가져간다
     volumes:
       - streamstate:/var/lib/kafka-streams
     depends_on:

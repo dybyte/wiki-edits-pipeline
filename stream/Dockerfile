@@ -19,7 +19,9 @@ RUN useradd --create-home --uid 10001 app \
 COPY --from=build /src/build/install/stream /app
 USER app
 
-# 힙 512MB로 시작한다. 창별 개수는 RocksDB(힙 밖)에 있어 힙을 많이 쓰지 않는다
+# 힙 512MB로 시작한다. 창별 개수는 RocksDB(힙 밖)에 있어 힙을 많이 쓰지 않는다.
+# -javaagent: Kafka Streams의 JMX 지표를 9404 포트에서 Prometheus 형식으로 내놓는다
 ENV STATE_DIR=/var/lib/kafka-streams \
-    JAVA_OPTS="-Xmx512m"
+    JAVA_OPTS="-Xmx512m -javaagent:/app/agent/jmx_prometheus_javaagent.jar=9404:/app/agent/jmx-exporter.yml"
+EXPOSE 9404
 ENTRYPOINT ["/app/bin/stream"]

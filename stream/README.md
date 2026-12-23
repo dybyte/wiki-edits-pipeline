@@ -1,34 +1,165 @@
 # stream: 위키별 1분 편집 수 (Kafka Streams)
 
-`wiki.recentchange`를 읽어 위키별 1분 편집 수를 세고 `wiki.edit_counts_1m`에 쓰는 Java 앱이다.
-ClickHouse가 그 토픽을 받아 `stream.edit_counts_1m`에 쌓고, dbt가 같은 (위키, 분)을 배치 결과와 비교한다.
+`wiki.recentchange` 토픽을 읽어 위키별 1분 편집 수를 세고 `wiki.edit_counts_1m` 토픽에 쓰는 Java 앱이다.
+ClickHouse가 그 토픽을 직접 읽어 `stream.edit_counts_1m`에 쌓고, dbt가 같은 (위키, 분)을 배치 결과와 비교한다.
 
-## 지금 상태
+배치 경로(컨슈머 → raw → dbt)는 매시간 한 번 지표를 만든다. 이 앱은 같은 Kafka 토픽에서 창이 끝나고 30초 뒤에 숫자를 낸다.
+두 경로가 같은 이벤트를 같은 규칙으로 세므로 결과가 같아야 하고, 다르면 어느 쪽이 왜 틀렸는지 찾을 수 있다.
 
-뼈대만 있다. `EditCountsTopology.build()`가 아직 예외를 던지므로 앱은 시작하자마자 종료된다.
-그래서 compose에서 `stream` profile로 묶어 `docker compose up`에는 포함하지 않는다.
+## 처리 흐름
 
-## 직접 쓰는 것
+```mermaid
+flowchart LR
+  IN[("wiki.recentchange<br/>키 event_id, 파티션 3개")] --> F["필터<br/>위키백과 문서 편집만"]
+  F --> RK["키를 wiki로 바꿈"]
+  RK --> RP[("리파티션 토픽<br/>같은 위키는 같은 파티션")]
+  RP --> W["1분 창으로 세기<br/>grace 30초"]
+  W -->|"창이 닫힐 때 한 번"| OUT[("wiki.edit_counts_1m<br/>파티션 1개")]
+  OUT --> CH[("ClickHouse<br/>stream.edit_counts_1m")]
+  CH -->|dbt| CMP["rpt_stream_vs_batch<br/>배치와 대조"]
+```
 
-| 위치 | 내용 |
-| --- | --- |
-| `src/main/java/io/github/dybyte/wikiedits/stream/EditCountsTopology.java` | 토폴로지 |
-| 같은 패키지에 새 클래스 | 시각 추출기, 결과 JSON 레코드 |
-| `src/test/java/io/github/dybyte/wikiedits/stream/` | TopologyTestDriver 테스트 |
+| 단계 | 하는 일 | 코드 |
+| --- | --- | --- |
+| 읽기 | JSON에서 집계에 필요한 필드만 읽는다. 깨진 JSON은 예외로 멈추지 않고 건너뛰며 `dropped-records` 지표에 센다 | `EditEvent`, `EditEventDeserializer` |
+| 시각 | 레코드 시각을 Kafka가 붙인 시각이 아니라 이벤트 안의 `meta.dt`로 정한다. 배치의 `event_ts`와 같은 값이다 | `EventTimeExtractor` |
+| 필터 | 위키백과(`*.wikipedia.org`) 일반 문서(namespace 0)의 `edit`·`new`만 남기고 canary는 뺀다. dbt staging의 `is_article_edit`과 같은 규칙이다 | `EditEvent.isArticleEdit` |
+| 키 변경 | 키를 `event_id`에서 `wiki`로 바꾼다. 리파티션 토픽을 거쳐 같은 위키가 한 파티션에 모인다 | `EditCountsTopology` |
+| 창 | 1분 창, grace 30초. 창이 닫히면 최종 값만 한 번 낸다 (`EmitStrategy.onWindowClose`). 창별 개수는 저장소에 1일 보관한다 | `EditCountsTopology` |
+| 출력 | 키 `위키\|창 시작`, 값 JSON | `EditCount` |
 
-## 이미 있는 것
+## 창이 닫히는 시점
 
-| 위치 | 하는 일 |
-| --- | --- |
-| `build.gradle.kts` | Java 21, kafka-streams 4.4.0, Jackson, 로그, 테스트 도구(kafka-streams-test-utils, JUnit 5) |
-| `App.java` | 환경 변수로 설정을 만들고 앱을 시작·종료한다. 처리 중 예외가 나면 종료 코드 1로 끝난다 |
-| `Dockerfile` | JDK로 빌드하고 JRE 이미지에 담는다. root가 아닌 사용자로 실행한다 |
-| `../docker-compose.yml`의 `kafka-init`, `stream` | 출력 토픽 생성(파티션 1개), 앱 실행 |
-| `../warehouse/init/02_stream.sql` | Kafka 엔진 테이블 → materialized view → MergeTree. 읽지 못한 메시지는 `stream.edit_counts_1m_errors`에 남긴다 |
+창을 닫는 것은 벽시계가 아니라 **스트림 시각**이다. 스트림 시각은 지금까지 본 이벤트 시각(`meta.dt`)의 최댓값이고,
+이벤트가 와야 앞으로 간다. 스트림 시각이 창의 끝 + grace를 지나면 창이 닫히고, 그 뒤에 도착한 그 창의 이벤트는 버려진다.
+
+예: 08:34 창(08:34:00 이상 08:35:00 미만)은 스트림 시각이 08:35:30이 되면 닫힌다. 실제로 이 창의 결과는
+08:35:30.308에 나왔다 (2026-12-19).
+
+grace는 순서가 뒤바뀐 이벤트를 기다려 주는 시간이다. 길게 잡으면 늦은 이벤트를 더 받아 주지만 결과가 그만큼 늦게 나온다.
+
+## 처리 보장
+
+기본값은 `exactly_once_v2`다. 입력 오프셋 커밋, 창별 개수(상태) 변경, 결과 출력을 한 트랜잭션으로 묶는다.
+앱이 처리 도중 강제 종료되면 끝나지 않은 트랜잭션은 통째로 취소되고, 다시 뜬 앱이 그 부분을 다시 처리한다.
+ClickHouse의 Kafka 엔진은 커밋된 트랜잭션의 메시지만 읽으므로(아래 "확인한 것") 취소된 결과는 테이블에 들어가지 않는다.
+
+exactly-once가 보장하는 것은 "토픽에 있는 레코드를 한 번씩만 반영한다"까지다. 아래 둘은 범위 밖이다.
+
+- **토픽에 같은 이벤트가 두 번 들어 있으면 두 번 센다.** 프로듀서가 강제 종료된 뒤 마지막 체크포인트 이후를 다시 보내면 생긴다.
+  배치는 staging에서 `event_id`로 거르지만 이 앱은 거르지 않는다.
+- **창이 닫힌 뒤에 도착한 이벤트는 버린다.** 앱이 멈췄다가 밀린 이벤트를 한꺼번에 따라잡는 동안 생긴다.
+  얼마나, 왜 생기는지는 아래 [밀린 이벤트를 따라잡을 때](#밀린-이벤트를-따라잡을-때)에 있다.
+
+두 경우를 실제로 만들어 잰 결과는 [experiments/README.md](../experiments/README.md)의 S1~S4에 있다.
+
+`at_least_once`와의 차이도 쟀다. 같은 강제 종료 5회에서 `exactly_once_v2`는 (위키, 분) 331개가 배치와 모두 같았고,
+`at_least_once`(상태 저장소 캐시 0)는 편집 2,330건을 3,373건으로 셌다 (45% 더 셈, 같은 창의 결과가 다시 나온 창 90개).
+`at_least_once`는 죽으면 마지막 커밋(30초 주기) 지점으로 돌아가는데, 그 뒤에 처리한 이벤트를 두 단계가 각각 다시 처리한다.
+집계 단계는 이미 센 레코드를 리파티션 토픽에서 다시 읽고, 앞 단계는 원본을 다시 읽어 같은 이벤트를 한 번 더 보낸다.
+재시작한 뒤 첫 커밋 전에 또 죽으면 같은 지점으로 한 번 더 돌아간다 (더 센 1,048건 중 790건이 이 경우였다).
+
+## 밀린 이벤트를 따라잡을 때
+
+앱이 멈췄다 다시 뜨면 밀린 이벤트를 평소의 수십~수백 배 속도로 읽는다. 스트림 시각이 벽시계보다 훨씬 빨리 가는 이 구간에서만
+드러나는 문제 두 가지를 실험에서 찾았다. 하나는 고쳤고, 하나는 줄였지만 한계가 남아 있다.
+
+### 닫힌 창의 결과가 경고 없이 빠짐 (고침)
+
+**증상.** 앱을 5번 강제 종료한 실험(S1)에서 한 분(09:13)의 창 41개, 편집 231건이 스트림 결과에 아예 없었다.
+버린 레코드 경고도 `dropped-records` 지표도 0이었고, 배치와 대조해서야 보였다.
+
+**원인.** `onWindowClose`는 닫힌 창을 레코드마다 내보내지 않고 벽시계 1초에 한 번씩 모아서 내보낸다. 내보낼 창은 창 저장소에서 찾는데,
+저장소는 보관 기간보다 오래된 창을 돌려주지 않는다. 보관 기간의 기본값은 창 크기 + grace, 여기서는 90초다. 그래서 창 하나는
+
+- 스트림 시각이 창 시작 + 90초가 되면 닫혀서 내보낼 수 있게 되고,
+- 스트림 시각이 창 시작 + 120초가 되면 저장소 조회에서 빠진다.
+
+평소에는 이 30초가 벽시계로도 30초라서 1초마다 도는 내보내기가 놓칠 일이 없다. 밀린 이벤트를 따라잡을 때는 스트림 시각 30초가
+벽시계로 수 밀리초 만에 지나가므로, 두 번의 내보내기 사이에 창이 닫히고 조회 범위에서 빠진다. 그 뒤의 내보내기는 그 창을 다시 찾지 않는다.
+버린 것이 아니라 내보내지 못한 것이라 경고도 지표도 없다.
+
+앱이 뜬 뒤에 쓴 창은 저장소 앞의 메모리 캐시에 있어 보관 기간과 무관하게 조회된다. 그래서 사라지는 것은 **재시작 전에 써 둔 창**
+(디스크에 남았거나 변경 로그에서 복구한 것), 곧 앱이 멈추는 순간 열려 있던 창이다.
+
+**고침.** 창 저장소의 보관 기간을 1일로 늘렸다 (`Materialized.withRetention`, `EditCountsTopology.STORE_RETENTION`).
+앱이 하루 안에 따라잡는 한 닫힌 창은 저장소에 남아 있다. 하루치 (위키, 분)은 약 7만 개다. 7시간치를 담은 저장소 디렉터리가 1.3MB였다.
+
+**확인.** 단위 테스트 `closedWindowsAreAllWrittenWhenCatchingUpABacklog`가 이 상황을 재현한다. 보관 기간 설정을 빼면 창 10개 중
+마지막 하나만 나와서 실패한다. 고친 빌드로 같은 실험(강제 종료 5회)을 다시 돌리면 비교한 창 331개, 편집 2,037건이
+배치와 모두 같고 빠진 창은 없다.
+
+### 따라잡는 동안 늦었다고 버리는 레코드 (줄였고, 한계가 남음)
+
+**증상.** 앱을 10분 멈췄다 켠 실험(S3a)에서 비교 구간 12분의 편집 4,065건 중 2,260건(56%)을 "창이 이미 닫혔다"며 버렸다.
+멈춘 10분은 분마다 3분의 1만 세었다. 이쪽은 한 건마다 경고 로그가 남고 지표도 오른다.
+
+**원인.** 원본 토픽의 키가 `event_id`라서 한 위키의 이벤트가 파티션 3개에 고르게 흩어져 있다. 앱은 파티션마다 태스크 하나가 읽어
+리파티션 토픽에 쓰고, 뒤 단계가 그것을 위키별로 센다. 세 태스크가 이벤트 시각을 서로 맞춰 가며 읽게 하는 장치는 없다.
+컨슈머는 한 파티션에서 받아 온 묶음을 다 넘긴 뒤 다음 파티션으로 가는데, 묶음의 최대 크기(`max.partition.fetch.bytes`)가
+기본 1MB, 이 토픽에서는 약 1,400건으로 한 파티션의 2분치다. 평소에는 묶음에 몇 건뿐이라 차이가 없다. 밀린 것을 읽을 때는
+묶음이 가득 차서 한 파티션이 2~4분 앞서 나가고, 그 레코드가 뒤 단계의 스트림 시각을 밀어 올려 창을 닫는다.
+나머지 두 파티션의 레코드는 창이 닫힌 뒤에 도착해 버려진다. 3분의 1만 센 것은 앞서 나간 파티션 하나의 몫이다.
+
+**줄임.** 앱의 주 컨슈머만 `max.partition.fetch.bytes`를 32KB로 낮췄다 (약 45건, 한 파티션의 4초치. 상태 복구용 컨슈머는 그대로 둔다).
+grace 30초보다 훨씬 작아서, 파티션을 번갈아 읽어도 창이 닫히기 전에 세 파티션의 레코드가 모두 도착한다.
+
+| 같은 빌드, 2분 정지 후 재시작 | 버린 레코드 | 입력 파티션별 남은 양 |
+| --- | --- | --- |
+| 32KB | 0건 | 세 파티션이 나란히 줄었다 (1052/1058/1043 → 765/767/738 → 374/360/351 → 0) |
+| 1MB (컨슈머 기본값) | 132건 | 한 파티션씩 차례로 비웠다 |
+
+고친 빌드로 10분 정지 실험을 다시 돌렸다. 18,431건이 밀렸고 재시작 5초 만에 따라잡았다.
+
+| 10분 정지 후 재시작 | 고치기 전 | 고친 뒤 |
+| --- | --- | --- |
+| 비교 구간(12분)의 편집 수 | 4,065건 | 3,418건 |
+| 늦어서 버린 레코드 | 2,260건 (56%) | 31건 (0.9%) |
+| 결과가 나오지 않은 편집 | 63건 | 0건 |
+| 스트림이 더 센 건수 / 두 번 나온 창 | 0 / 0 | 0 / 0 |
+
+남은 31건은 모두 입력 파티션 2의 레코드이고, 앞선 파티션보다 31~47초 뒤에 처리됐다 (16:40~16:44 창).
+리파티션 토픽에는 값으로 `event_id`가 실려 있어서, 앞 단계가 처리한 순서를 원본 파티션·오프셋과 맞춰 볼 수 있다.
+그렇게 본 원인은 두 가지가 겹친 것이다.
+
+- 재시작 직후 파티션 2만 두세 번 늦게 읽히기 시작했다 (이벤트 시각으로 약 15초치). Kafka Streams는 태스크를 하나씩 준비시키고,
+  준비된 태스크부터 처리를 시작한다. 같은 구성에서 라이브러리 로그를 INFO로 올려 다시 켜 보니 입력 태스크 둘이 먼저 준비됐고
+  나머지 하나는 83밀리초 뒤에 준비됐다 (그 사이 상태 복구 스레드가 집계 태스크의 복구를 준비하고 있었다).
+- 그 뒤로는 세 파티션을 같은 바이트씩 읽었는데, 멈춘 10분 동안 파티션 2에 쌓인 바이트가 가장 적은 파티션보다 2.4% 많았다.
+  같은 바이트씩 읽으면 바이트가 많은 파티션은 시각으로는 뒤처진다.
+
+입력 토픽의 실제 배치 크기로 계산하면, 같은 바이트씩 읽기만으로는 시각 차가 32초까지 벌어져도 버려지는 레코드가 없다.
+파티션 하나가 두세 번 늦게 시작한다고 두면 0.5~1.7%가 버려지고, 버려지는 분도 실제와 같다.
+
+**남은 한계.** 32KB는 파티션마다 "같은 바이트씩" 읽게 할 뿐 "같은 시간씩" 읽게 하지는 않는다.
+
+- **grace 30초에 여유가 거의 없다.** 위 10분 정지에서 같은 바이트씩 읽기만으로 시각 차가 32초까지 갔다. 평소 속도로 쌓인 다른 구간
+  75분치를 같은 방법으로 계산하면 최대 26초다. 읽기 시작이 10초만 어긋나도 버리는 레코드가 생긴다.
+  37분 멈췄다 켠 한 번(밀린 80,173건)에서는 편집 10,527건 중 113건(1.1%)을 버렸고 늦은 정도는 31~45초였다.
+- **강제 종료 뒤에는 어긋남이 더 클 수 있다.** `at_least_once` 실험(S2)의 첫 재시작에서 리파티션 토픽의 한 파티션에는 이벤트 시각이
+  53초를 앞서 나간 레코드(17:18:47→17:19:40)가 먼저 쓰였고, 그 뒤에야 17:18:47부터의 나머지 레코드가 쓰였다. 그 한 번에 42건을 버렸다.
+  같은 종료를 `exactly_once_v2`로 5번 했을 때(S1)는 0건이었다.
+- **배치가 크면 제한이 듣지 않는다.** 컨슈머는 제한보다 큰 배치도 하나는 통째로 받는다. 평소 이 토픽의 배치는 평균 1.8건(1.3KB)이지만,
+  프로듀서가 밀린 이벤트를 빠르게 다시 보낼 때는 평균 58건(22KB), 최대 716건(256KB, 한 파티션의 약 1분치)이었다.
+  2026-12-19에 실험 도중 호스트가 6시간 10분 잠들었다 깨어났다 (계획한 실험이 아니다). 프로듀서는 저장해 둔 위치부터 약 66만 건을
+  6분이 안 되는 시간에 다시 보냈고(평소의 약 60배 속도), 앱은 처음 2분 30초 동안 수천 건 뒤처진 채 따라가면서 편집 4,605건을 버렸다
+  (잠든 구간 편집 101,968건의 4.5%. 버림은 그중 10:24~13:38의 72개 분에 몰렸고 그 구간 편집의 8.5%다. 늦은 정도 31~124초). 앱이 토픽 끝에 붙은 뒤의 3분 동안은 한 건도 버리지 않았다.
+  같은 구간에서 배치 경로는 691,439건을 빠짐도 중복도 없이 적재했다.
+
+버린 레코드는 숨겨지지 않는다. 경고 로그, `dropped-records` 지표, 대조 모델의 `diff`에 그대로 나오고 배치 마트는 영향을 받지 않는다.
+호스트가 잠들었던 6시간 구간에서도 대조에서 나온 "스트림이 덜 센 건수"는 경고 로그 수와 한 건도 어긋나지 않았다.
+
+**구조로 없애는 방법 (하지 않았다).**
+
+| 방법 | 얻는 것 | 대가 |
+| --- | --- | --- |
+| 프로듀서가 키를 `wiki`로 보낸다 | 한 위키의 이벤트가 한 파티션에 순서대로 있어, 키 변경과 리파티션 토픽, 파티션 사이의 합류가 모두 사라진다 | 큰 위키가 있는 파티션에 부하가 쏠린다. 수집 쪽 결정을 바꾸는 일이다 |
+| 입력 파티션마다 리파티션 토픽을 따로 두고, 뒤 단계 태스크가 세 토픽을 시각 순으로 합친다 (`max.task.idle.ms`) | 원본 토픽은 그대로 두고 시각 순 합류를 얻는다 | 내부 토픽과 토폴로지가 늘어난다 |
+| grace를 늘린다 | 설정만 바꾼다. 90초면 10분 정지에서 본 47초를, 3분이면 프로듀서가 몰아 보낼 때 본 124초를 덮는다 | 결과가 그만큼 늦게 나오고 원인은 그대로다. 더 큰 지연이 오면 다시 버린다 |
 
 ## 출력 계약
 
-ClickHouse의 Kafka 엔진 테이블이 이 모양을 읽는다. 필드 이름이나 시각 형식을 바꾸면 `02_stream.sql`도 같이 바꾼다.
+ClickHouse의 Kafka 엔진 테이블이 이 모양을 읽는다. 필드 이름이나 시각 형식을 바꾸면 [`02_stream.sql`](../warehouse/init/02_stream.sql)도 같이 바꾼다.
 
 ```
 토픽  wiki.edit_counts_1m
@@ -37,21 +168,63 @@ ClickHouse의 Kafka 엔진 테이블이 이 모양을 읽는다. 필드 이름�
       window_start, emitted_at은 UTC epoch 밀리초 정수
 ```
 
+`stream.edit_counts_1m`은 같은 창의 결과가 여러 번 와도 모두 남긴다 (토픽에서 읽은 파티션·오프셋도 같이 저장한다).
+읽지 못한 메시지는 `stream.edit_counts_1m_errors`에 이유와 함께 남는다.
+
+## 배치와 비교
+
+dbt 모델 [`rpt_stream_vs_batch`](../dbt/models/marts/rpt_stream_vs_batch.sql)가 (분, 위키)별로 두 값을 나란히 놓는다. Airflow가 매시간 다시 만든다.
+
+| 컬럼 | 뜻 |
+| --- | --- |
+| `batch_edit_count` | staging에서 다시 센 값. 0이면 배치에 이 분이 없다 |
+| `stream_edit_count` | 이 앱이 낸 값 중 가장 늦게 나온 것. 0이면 스트림에 이 창이 없다 |
+| `diff` | 스트림 - 배치. 양수면 스트림이 더 셌다 |
+| `stream_copies` | 앱이 이 창의 결과를 출력 토픽에 몇 번 썼는지. 정상은 1 |
+| `stream_copies_differ` | 여러 번 들어온 값이 서로 달랐으면 1 |
+
+비교하는 범위는 앱이 처음 결과를 낸 다음 분부터, 기준 시각보다 5분 넘게 전에 끝난 창까지다.
+값이 다른 행이 최근 24시간 안에 있으면 [`assert_stream_matches_batch`](../dbt/tests/assert_stream_matches_batch.sql)가 **경고**를 낸다.
+배치 마트는 이 값과 무관하게 맞으므로 DAG를 실패시키지는 않는다.
+
 ## 설정
 
-앱은 환경 변수만 읽는다. 실험에서 바꾸는 값은 compose에서 `STREAM_`으로 시작하는 이름으로 넘긴다.
+앱은 환경 변수만 읽는다. compose에서는 `STREAM_`으로 시작하는 이름으로 넘긴다.
 
-| 앱 변수 | compose에서 바꿀 때 | 기본값 | 쓰는 실험 |
+| 앱 변수 | compose에서 바꿀 때 | 기본값 | 설명 |
 | --- | --- | --- | --- |
-| `WINDOW_GRACE_SEC` | `STREAM_GRACE_SEC` | 30 | S3 |
-| `PROCESSING_GUARANTEE` | `STREAM_PROCESSING_GUARANTEE` | `exactly_once_v2` | S2 |
-| `STATESTORE_CACHE_MAX_BYTES` | `STREAM_CACHE_MAX_BYTES` | Kafka Streams 기본값 | S2 |
-| `AUTO_OFFSET_RESET` | `STREAM_AUTO_OFFSET_RESET` | `latest` | 처음 시작할 때만 |
-| `KAFKA_BOOTSTRAP`, `INPUT_TOPIC`, `OUTPUT_TOPIC`, `APPLICATION_ID`, `STATE_DIR` | 없음 | compose가 정한 값 | |
+| `WINDOW_GRACE_SEC` | `STREAM_GRACE_SEC` | 30 | 창이 끝난 뒤 늦은 이벤트를 받아 주는 시간 |
+| `PROCESSING_GUARANTEE` | `STREAM_PROCESSING_GUARANTEE` | `exactly_once_v2` | `at_least_once`로 바꾸면 강제 종료 뒤 다시 세는 것을 볼 수 있다 |
+| `STATESTORE_CACHE_MAX_BYTES` | `STREAM_CACHE_MAX_BYTES` | Kafka Streams 기본값 (10MB) | 상태 저장소 앞의 메모리 캐시 |
+| `MAX_PARTITION_FETCH_BYTES` | `STREAM_MAX_PARTITION_FETCH_BYTES` | 32768 | 파티션 하나에서 한 번에 가져오는 양(바이트). 컨슈머 기본값은 1MB다. 줄인 이유는 [밀린 이벤트를 따라잡을 때](#밀린-이벤트를-따라잡을-때) |
+| `AUTO_OFFSET_RESET` | `STREAM_AUTO_OFFSET_RESET` | `latest` | 커밋한 오프셋이 없을 때 원본 토픽을 어디부터 읽을지 |
+| `APPLICATION_ID` | `STREAM_APPLICATION_ID` | `wiki-edit-counts` | 컨슈머 그룹 이름이자 내부 토픽 이름의 앞부분 |
+| `KAFKA_BOOTSTRAP`, `INPUT_TOPIC`, `OUTPUT_TOPIC`, `STATE_DIR` | 없음 | compose가 정한 값 | |
 
-`AUTO_OFFSET_RESET`은 이 `application.id`로 커밋한 오프셋이 없을 때만 쓰인다.
-`latest`라서 앱을 켠 뒤의 이벤트만 센다. 켠 직후의 첫 분은 일부만 세므로 비교에서 뺀다.
-`earliest`로 두면 토픽에 남은 며칠치를 한꺼번에 따라잡는다. 이건 S3과 같은 상황이라 S0 결과에 섞인다.
+`AUTO_OFFSET_RESET`은 원본 토픽에만 적용한다 (`Consumed.withOffsetResetPolicy`). 컨슈머 설정으로 주면 리파티션 토픽에도 적용돼서,
+리파티션 토픽에 커밋한 오프셋이 생기기 전에 앱이 다시 뜨면 앞 단계가 써 둔 레코드를 건너뛸 수 있다.
+`latest`라서 앱을 처음 켠 뒤의 이벤트만 센다. 켠 직후의 첫 분은 일부만 세므로 비교에서 뺀다.
+`earliest`로 두면 토픽에 남은 며칠치를 한꺼번에 따라잡는다.
+
+`APPLICATION_ID`를 바꾸면 새 앱으로 취급돼 상태 없이 처음부터 시작한다. 설정을 바꿔 실험할 때 이전 앱의 상태를 이어받지 않게 하려고 쓴다.
+바꿔 띄운 앱의 결과도 같은 출력 토픽에 들어가므로, 두 앱이 같은 시간대를 처리하면 같은 창의 결과가 두 번 생긴다.
+
+## 지표
+
+Kafka Streams는 지표를 JMX로 내놓는다. JVM에 붙인 [Prometheus JMX exporter](https://github.com/prometheus/jmx_exporter) agent가
+9404 포트에서 Prometheus 형식으로 바꿔 주고, Prometheus가 `stream` job으로 10초마다 가져간다.
+Grafana의 "실시간 경로: 위키별 1분 편집 수" 대시보드(http://localhost:3000)에서 본다.
+
+| 지표 (Prometheus 이름) | 뜻 |
+| --- | --- |
+| `kafka_streams_stream_task_metrics_dropped_records` | 세지 못하고 버린 레코드 수 (늦게 왔거나 시각을 읽지 못한 것). 앱이 다시 뜨면 0부터 시작한다 |
+| `kafka_streams_stream_processor_node_metrics_record_e2e_latency_max` | 이벤트 시각(`meta.dt`)부터 앱이 처리한 시각까지 걸린 시간 (밀리초). 읽기는 평소 1초 안쪽이다 |
+| `kafka_streams_stream_topic_metrics_records_consumed`, `..._records_produced` | 토픽별로 읽고 쓴 레코드 수 |
+| `kafka_streams_stream_metrics_client_state` | 앱 상태. 2가 RUNNING |
+| `kafka_consumergroup_lag{consumergroup="wiki-edit-counts"}` | 아직 읽지 않은 메시지 수. kafka-exporter가 재므로 앱이 꺼져 있어도 나온다 |
+
+버린 레코드는 로그에도 남는다. 한 건마다 `Skipping record for expired window`로 시작하는 경고 한 줄이고,
+어느 토픽 위치의 레코드가 어느 창에 얼마나 늦었는지 적혀 있다.
 
 ## 명령
 
@@ -61,28 +234,14 @@ ClickHouse의 Kafka 엔진 테이블이 이 모양을 읽는다. 필드 이름�
 cd stream && ./gradlew test
 ```
 
-```bash
-cd stream && ./gradlew build
-```
-
-앱 켜기, 로그 보기, 끄기 (저장소 루트에서):
-
-```bash
-docker compose --profile stream up -d --build stream
-```
+앱은 `docker compose up -d --build`에 포함돼 있다. 로그 보기와 설정을 바꿔 다시 띄우기 (저장소 루트에서):
 
 ```bash
 docker compose logs -f stream
 ```
 
 ```bash
-docker compose stop stream
-```
-
-실험에서 설정을 바꿔 다시 띄우는 예 (grace 0초):
-
-```bash
-STREAM_GRACE_SEC=0 docker compose --profile stream up -d stream
+STREAM_APPLICATION_ID=wiki-edit-counts-grace0 STREAM_GRACE_SEC=0 docker compose up -d stream
 ```
 
 ClickHouse volume에 이미 데이터가 있으면 `02_stream.sql`이 자동으로 실행되지 않는다. 한 번 직접 실행한다. 다시 실행해도 안전하다:
@@ -91,10 +250,35 @@ ClickHouse volume에 이미 데이터가 있으면 `02_stream.sql`이 자동으�
 docker compose exec -T clickhouse clickhouse-client --user wiki --password wiki --multiquery < warehouse/init/02_stream.sql
 ```
 
-## 확인한 것 (2026-12-17)
+## 테스트
 
-- Gradle 빌드, Docker 이미지 빌드, 컨테이너 실행. 지금은 `build()`의 예외로 종료하는 것까지 확인했다.
-- ClickHouse Kafka 엔진은 **커밋된 트랜잭션의 메시지만 읽는다** (`read_committed`).
-  임시 토픽에 트랜잭션 커밋 2건, 중단 1건, 깨진 메시지 1건을 넣었다.
-  커밋된 2건은 `edit_counts_1m`에, 깨진 1건은 `edit_counts_1m_errors`에 들어갔고, 중단된 1건은 들어가지 않았다.
-- 테이블을 만들기 전에 토픽에 넣은 메시지도 읽었다. 새 컨슈머 그룹은 토픽 처음부터 읽는다.
+`TopologyTestDriver`로 브로커 없이 토폴로지를 돌린다. 레코드 시각(`meta.dt`)을 직접 넣어 창과 grace가 어떻게 움직이는지 확인한다.
+
+| 테스트 | 확인하는 것 |
+| --- | --- |
+| `countsEditsPerWikiInEachOneMinuteWindow` | 위키별, 분별로 따로 센다 |
+| `windowStartsExactlyOnTheMinute` | 창은 분 시작 이상, 다음 분 시작 미만이다 |
+| `lateEventWithinGraceIsCounted` | 창이 닫히기 1밀리초 전에 온 늦은 이벤트는 센다 |
+| `lateEventAfterGraceIsDropped` | 창이 닫힌 뒤에 온 이벤트는 버리고 `dropped-records` 지표가 1 오른다 |
+| `onlyWikipediaArticleEditsAreCounted` | 필터 규칙. 세지 않는 경우 12가지 (다른 유형, 다른 namespace, 다른 사이트, canary, 필드 누락, 깨진 JSON 등) |
+| `resultIsWrittenOnceAndOnlyAfterTheWindowCloses` | 창이 열려 있는 동안에는 아무것도 내지 않고, 닫힌 뒤 한 번만 낸다. 출력 JSON의 모양 |
+| `sameEventSentTwiceIsCountedTwice` | 토픽에 두 번 들어온 이벤트는 두 번 센다 (알려진 동작) |
+| `closedWindowsAreAllWrittenWhenCatchingUpABacklog` | 벽시계가 멈춘 채 10분치를 한꺼번에 처리해도 닫힌 창 10개가 모두 나온다. 창 저장소 보관 기간을 기본값으로 두면 마지막 창 하나만 나온다 |
+
+테스트 드라이버는 닫힌 창을 내보내는 간격(운영 기본값은 벽시계 1초)을 0으로 바꿔 놓는다. 그대로 두면 "따라잡는 동안에는 내보내지 못한다"가
+재현되지 않아서 테스트 설정에서 1초로 되돌렸다.
+
+토폴로지를 한 군데씩 일부러 망가뜨렸을 때(창 닫힘 출력 제거, 시각 추출기 제거, grace 변경, 필터 조건 제거, 보관 기간 설정 제거 등 11가지)
+테스트가 모두 실패하는 것도 확인했다.
+
+## 확인한 것
+
+- ClickHouse Kafka 엔진은 **커밋된 트랜잭션의 메시지만 읽는다** (`read_committed`). 임시 토픽에 트랜잭션 커밋 2건, 중단 1건,
+  깨진 메시지 1건을 넣었더니 커밋된 2건은 `edit_counts_1m`에, 깨진 1건은 `edit_counts_1m_errors`에 들어갔고
+  중단된 1건은 들어가지 않았다 (2026-12-17).
+- 새 volume에서 `docker compose up -d --build`만으로 앱이 뜨고 첫 창의 결과가 ClickHouse까지 들어왔다.
+  메모리는 약 340MB를 썼다 (2026-12-19).
+- 강제 종료한 앱을 30초 뒤에 다시 띄우면 RUNNING이 될 때까지 8~11초가 걸린다 (재시작 10번 중 9번).
+  죽은 인스턴스의 세션(45초)이 만료돼야 새 인스턴스가 파티션을 받기 때문이다. 만료된 뒤에 띄운 한 번은 1.2초였다 (2026-12-19).
+- 스트림 값이 배치와 다르면 DAG는 경고만 남기고 성공한다. 앱이 레코드를 버린 뒤의 정시 실행에서 비교 테스트가
+  `WARN 982`를 냈고(`PASS=15 WARN=1`) DAG 실행은 성공으로 끝났다 (2026-12-19).

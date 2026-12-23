@@ -17,7 +17,15 @@ java {
 
 val kafkaVersion = "4.4.0"
 
+// Prometheus JMX exporter. 앱 코드가 쓰는 라이브러리가 아니라 JVM에 붙이는 agent라서 따로 받는다.
+// Maven Central의 이 좌표에는 1.0.1까지 있다 (2026-12-19 확인)
+val jmxAgent: Configuration by configurations.creating {
+    isTransitive = false
+}
+
 dependencies {
+    jmxAgent("io.prometheus.jmx:jmx_prometheus_javaagent:1.0.1")
+
     implementation("org.apache.kafka:kafka-streams:$kafkaVersion")
     // JSON 읽기·쓰기. kafka-streams 4.4.0이 쓰는 버전과 맞춘다
     implementation("com.fasterxml.jackson.core:jackson-databind:2.21.7")
@@ -34,6 +42,18 @@ dependencies {
 
 application {
     mainClass = "io.github.dybyte.wikiedits.stream.App"
+}
+
+distributions {
+    main {
+        contents {
+            // 실행 파일 묶음의 agent/ 아래에 넣는다. 설정 파일(src/main/dist/agent/jmx-exporter.yml)도 같은 곳으로 간다
+            from(jmxAgent) {
+                into("agent")
+                rename { "jmx_prometheus_javaagent.jar" }
+            }
+        }
+    }
 }
 
 tasks.test {

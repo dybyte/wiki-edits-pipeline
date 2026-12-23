@@ -1,5 +1,7 @@
-# source: dbt가 만들지 않은 테이블. 여기서는 컨슈머(또는 load_sample.py)가 채우는 raw 테이블이다.
-# 모델에서는 {{ source('raw', 'raw_recentchange') }}로 가리킨다.
+# source: dbt가 만들지 않은 테이블.
+#   raw.raw_recentchange   컨슈머(또는 load_sample.py)가 채운다
+#   stream.edit_counts_1m  Kafka Streams 앱의 결과를 ClickHouse가 Kafka에서 직접 읽어 채운다 (warehouse/init/02_stream.sql)
+# 모델에서는 {{ source('raw', 'raw_recentchange') }}처럼 가리킨다.
 sources:
   - name: raw
     schema: raw   # ClickHouse의 raw 데이터베이스
@@ -8,3 +10,11 @@ sources:
         loaded_at_field: ingested_at
         freshness:
           warn_after: {count: 15, period: minute}   # 15분 넘게 새 데이터가 없으면 경고
+  - name: stream
+    schema: stream   # ClickHouse의 stream 데이터베이스
+    tables:
+      - name: edit_counts_1m
+        description: "위키별 1분 편집 수. 같은 창의 결과가 여러 번 오면 모두 남아 있다"
+        loaded_at_field: ingested_at
+        freshness:
+          warn_after: {count: 15, period: minute}   # 스트림 앱이 멈추면 새 결과가 오지 않는다

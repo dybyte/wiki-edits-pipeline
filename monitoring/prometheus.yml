@@ -8,6 +8,11 @@ scrape_configs:
     static_configs:
       - targets: ["kafka-exporter:9308"]   # compose 서비스 이름으로 찾는다
 
+  # Kafka Streams 앱. JVM에 붙인 JMX exporter agent가 9404 포트로 내놓는다 (stream/src/main/dist/agent)
+  - job_name: stream
+    static_configs:
+      - targets: ["stream:9404"]
+
   - job_name: prometheus   # Prometheus 자기 자신
     static_configs:
       - targets: ["localhost:9090"]

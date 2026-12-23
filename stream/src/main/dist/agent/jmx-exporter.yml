@@ -1,0 +1,12 @@
+# Prometheus JMX exporter 설정.
+# Kafka Streams는 지표를 JMX(JVM 안의 관리용 인터페이스)로 내놓는다. 이 agent가 그것을 읽어
+# Prometheus가 가져갈 수 있는 HTTP /metrics 로 바꿔 준다. 앱 코드는 건드리지 않는다.
+#
+# 이름은 agent의 기본 규칙대로 바뀐다. 끝의 -total은 떨어진다. 예:
+#   kafka.streams:type=stream-task-metrics,thread-id=...,task-id=1_0 의 dropped-records-total
+#   -> kafka_streams_stream_task_metrics_dropped_records{thread_id="...",task_id="1_0"}
+lowercaseOutputName: true
+# 쓰는 것만 내보낸다. JVM의 모든 MBean을 읽으면 수집 한 번이 느려진다
+includeObjectNames:
+  - "kafka.streams:*"                                         # 처리량, 버린 레코드 수, 스레드 상태
+  - "kafka.consumer:type=consumer-fetch-manager-metrics,*"    # 컨슈머가 본 lag (records-lag-max)
